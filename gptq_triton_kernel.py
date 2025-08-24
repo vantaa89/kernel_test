@@ -9,23 +9,24 @@ os.environ['TRITON_PRINT_AUTOTUNING'] = '1'
 
 @triton.autotune(
     configs=[
-        # triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128}, num_stages=1, num_warps=8),
+        triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 128}, num_stages=1, num_warps=8),
         triton.Config({'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 64}, num_stages=1, num_warps=8),
     ],
     key=['M', 'N', 'K', 'bits', 'GROUP_SIZE'],
+    reset_to_zero=['output_ptr']
 )
 @triton.jit
 def gptq_plus_delta_kernel(
     x_ptr, qweight_ptr, qzeros_ptr, scales_ptr, g_idx_ptr, delta_w_t_ptr, output_ptr,
     M, N, K,
-    bits: tl.constexpr, 
+    bits: tl.constexpr, GROUP_SIZE: tl.constexpr, 
     stride_xm, stride_xk,
     stride_qwk, stride_qwn,  # qweight: (in_packed, out)
     stride_qzg, stride_qzn,  # qzeros: (groups, out_packed)
     stride_sg, stride_sn,    # scales: (groups, out)
     stride_dwk, stride_dwn,  # delta_w_t: (in, out)
     stride_om, stride_on,
-    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, GROUP_SIZE: tl.constexpr
+    BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, 
 ):
     """
     Fused kernel for GPTQ quantized matmul + delta weight addition.
@@ -98,10 +99,10 @@ def gptq_plus_delta_kernel(
 
         delta_w_t_block = tl.load(
             delta_w_t_ptrs,
-            mask=(base_n + tl.arange(0, BLOCK_SIZE_N)[:, None] < N) & (base_k + tl.arange(0, GROUP_SIZE)[None, :] < K))
+            mask=(base_n + tl.arange(0, BLOCK_SIZE_N)[None, :] < N) & (base_k + tl.arange(0, GROUP_SIZE)[:, None] < K))
         
         # Dequantize - convert all to bf16 for consistent precision
-        dequantized_weights = (unpacked_qweight_block - unpacked_qzeros[None, :]).to(tl.bfloat16) * scales_block.to(tl.bfloat16)
+        dequantized_weights = (unpacked_qweight_block - unpacked_qzeros[None, :]).to(tl.bfloat16) * scales_block[None, :].to(tl.bfloat16)
         fused_weights = dequantized_weights + delta_w_t_block
         accumulator = tl.dot(x_block, fused_weights, accumulator)
     
@@ -248,14 +249,13 @@ def gptq_plus_delta_matmul(x, qweight, qzeros, scales, g_idx, delta_w_t, bits=4,
     gptq_plus_delta_kernel[grid_fn](
         x, qweight, qzeros, scales, g_idx, delta_w_t, output,
         M, N, K,
-        bits,
+        bits, group_size,
         x.stride(0), x.stride(1),
         qweight.stride(0), qweight.stride(1),  # [K_packed, N] format
         qzeros.stride(0), qzeros.stride(1),    # [num_groups, N_packed] format
         scales.stride(0), scales.stride(1),    # [num_groups, N] format
         delta_w_t.stride(0), delta_w_t.stride(1),  # [N, K] format
         output.stride(0), output.stride(1),
-        GROUP_SIZE=group_size,
     )
     return output
 
